@@ -1,0 +1,9 @@
+AFDC: 350 rows read, 350 open public EV stations kept
+AFDC: 48 stations with DC fast (313 ports), 306 with Level 2 (945 ports)
+AFDC: 0 stations without an open date
+IDOT: 22550 segments with a count, sampled into 55179 points every 150 m
+IDOT: median segment AADT 14,100, max 343,600
+Census: 783 tracts with their centre inside Chicago
+LEHD: jobs from 2023
+Census: population 2,673,107; missing median income in 19 tracts; missing housing share in 3
+Census: median tract density 15,533 people/mi2, median multi-unit share 27%
