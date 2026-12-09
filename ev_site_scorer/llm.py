@@ -28,19 +28,39 @@ def _api_key():
 
 
 def llm_available():
-    if not _api_key():
-        return False
+    return llm_status()[0]
+
+
+def llm_status():
+    """(usable, reason). Says exactly why Claude is off, so the app can show it."""
+    key = _api_key()
+    if not key:
+        return False, ("No ANTHROPIC_API_KEY found. On Streamlit Cloud: Manage app > Settings > Secrets, "
+                       'add the line ANTHROPIC_API_KEY = "sk-ant-..." and save.')
+    key = str(key).strip()
+    if not key.startswith("sk-ant-"):
+        return False, ("ANTHROPIC_API_KEY does not look like an Anthropic key (they start with sk-ant-). "
+                       "Check you did not paste the Census key.")
     try:
         import anthropic  # noqa: F401
-        return True
     except ImportError:
-        return False
+        return False, "The anthropic package is not installed. Add 'anthropic' to requirements.txt."
+    return True, f"Claude is on ({MODEL})."
+
+
+def test_connection():
+    """One tiny call. Returns (ok, message)."""
+    try:
+        _call("Reply with the single word OK.", "ping", 5)
+        return True, f"Connected to {MODEL}."
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {str(e)[:250]}"
 
 
 def _call(system, user, max_tokens=600):
     import anthropic
-    client = anthropic.Anthropic(api_key=_api_key())
-    msg = client.messages.create(model=MODEL, max_tokens=max_tokens, temperature=0,
+    client = anthropic.Anthropic(api_key=str(_api_key()).strip(), timeout=30)
+    msg = client.messages.create(model=MODEL, max_tokens=max_tokens,
                                  system=system, messages=[{"role": "user", "content": user}])
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
 
@@ -56,8 +76,13 @@ INTERPRET_SYSTEM = f"""You turn a request about EV charger sites in Chicago into
 Return ONLY a JSON object with these keys:
 "role": one of {json.dumps(list(ROLE_WEIGHTS))} or null,
 "n": number of sites wanted (integer 1-20) or null,
-"near": a Chicago place or address the user wants sites near (string, e.g. "the Loop", "O'Hare",
-        "5700 S Cottage Grove Ave") or null,
+"near": the Chicago place or address the user wants sites near, as written (e.g. "Hyde Park",
+        "the Loop", "O'Hare", "5700 S Cottage Grove Ave", "the South Side") or null,
+"near_is_street_address": true if "near" is a street address with a house number, else false,
+"near_lat", "near_lon": approximate centre of that place in decimal degrees (inside the City of
+        Chicago, latitude 41.64-42.03, longitude -87.95 to -87.52), or null if no place is given,
+"radius_mi": how far around that centre to search, in miles: about 1 for a landmark or address,
+        1.5-2 for a neighbourhood or community area, 3-6 for a whole side of the city; null if no place,
 "parking": one of {json.dumps(list(PARKING_TYPES))} or null,
 "charger": one of {json.dumps(list(CHARGER_TYPES))} or null,
 "notes": list of short strings for anything the tool cannot do (e.g. budget, a specific lot owner,
@@ -82,6 +107,7 @@ def rule_interpret(text):
         out["n"] = int(m.group(1))
     if "loop" in t or "downtown" in t:
         out["near"] = "the Loop"
+    out.update({"near_latlon": None, "radius_mi": None, "near_is_street_address": False})
     if "underground" in t or "heated" in t:
         out["parking"] = "Underground or heated garage"
     elif "garage" in t or "covered" in t:
@@ -103,7 +129,19 @@ def _clean(out):
              "parking": out.get("parking") if out.get("parking") in PARKING_TYPES else None,
              "charger": out.get("charger") if out.get("charger") in CHARGER_TYPES else None,
              "near": out.get("near") if isinstance(out.get("near"), str) and out.get("near").strip() else None,
-             "notes": [str(n) for n in out.get("notes") or []][:5]}
+             "notes": [str(n) for n in out.get("notes") or []][:5],
+             "near_is_street_address": bool(out.get("near_is_street_address"))}
+    try:
+        lat, lon = float(out.get("near_lat")), float(out.get("near_lon"))
+        ok = 41.64 <= lat <= 42.03 and -87.95 <= lon <= -87.52
+        clean["near_latlon"] = (lat, lon) if ok else None
+    except (TypeError, ValueError):
+        clean["near_latlon"] = None
+    try:
+        r = float(out.get("radius_mi"))
+        clean["radius_mi"] = min(max(r, 0.25), 6.0)
+    except (TypeError, ValueError):
+        clean["radius_mi"] = None
     try:
         n = int(out.get("n")) if out.get("n") is not None else None
         clean["n"] = n if n and 1 <= n <= 20 else None
@@ -119,7 +157,8 @@ def interpret(text, use_llm=True):
             return _clean(_json(_call(INTERPRET_SYSTEM, text, 300))), "LLM"
         except Exception as e:  # noqa: BLE001
             out = rule_interpret(text)
-            out["notes"].append(f"LLM unavailable ({type(e).__name__}); used the rule-based reader.")
+            out["notes"].append(f"Claude call failed ({type(e).__name__}: {str(e)[:150]}); "
+                                "used the rule-based reader.")
             return out, "rules"
     return rule_interpret(text), "rules"
 
@@ -128,15 +167,24 @@ PLACES = {"the loop": LOOP, "loop": LOOP, "downtown": LOOP,
           "o'hare": (41.9786, -87.9048), "ohare": (41.9786, -87.9048), "midway": (41.7868, -87.7522)}
 
 
-def resolve_near(near, geocode_fn):
+def resolve_near(out, geocode_fn):
+    """Returns (lat_lon, name, how). Street addresses go to the Census geocoder first; named places use
+    Claude's coordinates; a few landmarks are hard-coded as a fallback."""
+    near = out.get("near")
     if not near:
-        return None, None
+        return None, None, None
+    if out.get("near_is_street_address") or re.match(r"^\s*\d+\s", near):
+        res = geocode_fn(near)
+        if res:
+            return (res[0], res[1]), near, "Census geocoder"
+    if out.get("near_latlon"):
+        return out["near_latlon"], near, "approximate centre from Claude"
     key = near.lower().strip().replace("’", "'")
     for name, pt in PLACES.items():
         if name in key:
-            return pt, name.title()
+            return pt, near, "built-in landmark"
     res = geocode_fn(near)
-    return ((res[0], res[1]), near) if res else (None, None)
+    return ((res[0], res[1]), near, "Census geocoder") if res else (None, None, None)
 
 
 # ----------------------------------------------------------------------------- 2. memo

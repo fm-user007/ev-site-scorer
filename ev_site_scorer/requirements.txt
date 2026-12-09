@@ -4,5 +4,5 @@ numpy
 folium
 streamlit-folium
 requests
-anthropic
+anthropic>=2.18
 tabulate

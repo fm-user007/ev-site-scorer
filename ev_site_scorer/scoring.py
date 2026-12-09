@@ -337,3 +337,43 @@ def geocode(address, use_census=True):
         lat, lon = OFFLINE_GAZETTEER[key]
         return lat, lon, "offline sample list"
     return None
+
+
+def local_candidates(data, center, radius_mi, max_points=150):
+    """Candidate sites inside a circle: a regular grid of points plus tract centres, all inside Chicago.
+    Spacing adapts so a 0.5-mile circle and a 5-mile circle both give a useful number of sites."""
+    lat0, lon0 = center
+    spacing = max(0.15, radius_mi * np.sqrt(np.pi / max_points))
+    n = int(np.ceil(radius_mi / spacing))
+    dlat = spacing / MILES_PER_DEG_LAT
+    dlon = spacing / (MILES_PER_DEG_LAT * np.cos(np.radians(lat0)))
+    out, seen = [], set()
+    for i in range(-n, n + 1):
+        for j in range(-n, n + 1):
+            lat, lon = lat0 + i * dlat, lon0 + j * dlon
+            d = float(miles_between(lat0, lon0, lat, lon))
+            if d > radius_mi or (i == 0 and j == 0) or not inside_service_area(lat, lon, data):
+                continue
+            f = data.point_features(lat, lon)
+            road = f["busiest_road"].strip() or "unnamed road"
+            label = f"Near {road} ({lat:.4f}, {lon:.4f})"
+            if label in seen:
+                continue
+            seen.add(label)
+            out.append({"label": label, "lat": lat, "lon": lon, "dist_mi": round(d, 2), "_f": f})
+    for p in candidate_points(data, center, radius_mi):
+        p["dist_mi"] = round(float(miles_between(lat0, lon0, p["lat"], p["lon"])), 2)
+        out.append(p)
+    return out
+
+
+def spread_out(passed, n, min_sep_mi):
+    """Best n sites, skipping any site closer than min_sep_mi to one already chosen,
+    so the shortlist offers real alternatives instead of neighbouring points on one road."""
+    chosen = []
+    for i, r in passed.iterrows():
+        if all(miles_between(r.lat, r.lon, passed.at[j, "lat"], passed.at[j, "lon"]) >= min_sep_mi for j in chosen):
+            chosen.append(i)
+        if len(chosen) == n:
+            break
+    return passed.loc[chosen]

@@ -8,7 +8,7 @@ import folium
 
 from scoring import (Data, ROLE_WEIGHTS, FACTORS, LABELS, GROUPS, HELP, PARKING_TYPES, CHARGER_TYPES,
                      DEFAULT_PARKING, DEFAULT_CHARGER, score_pool, stability, candidate_points,
-                     geocode, inside_service_area)
+                     local_candidates, spread_out, geocode, inside_service_area)
 import llm
 
 try:
@@ -27,8 +27,9 @@ def get_data():
 
 data = get_data()
 ss = st.session_state
-for k, v in {"role": "Fleet operator", "points": [], "n": 5, "near": None, "near_name": None,
-             "last_click": None, "messages": [], "parking": DEFAULT_PARKING, "charger": DEFAULT_CHARGER}.items():
+for k, v in {"role": "Fleet operator", "points": [], "n": 5, "near": None, "near_name": None, "anchor": None,
+             "radius": 1.0, "last_click": None, "messages": [], "parking": DEFAULT_PARKING,
+             "charger": DEFAULT_CHARGER}.items():
     ss.setdefault(k, v)
 
 
@@ -41,13 +42,21 @@ def do_interpret():
             ss[key] = out[key]
     if out["n"]:
         ss.n = out["n"]
-    ss.near, ss.near_name = llm.resolve_near(out["near"], lambda a: geocode(a, ss.get("use_census", True)))
-    if out["near"] and not ss.near:
+    near, name, how = llm.resolve_near(out, lambda a: geocode(a, ss.get("use_census", True)))
+    if near and not inside_service_area(near[0], near[1], data):
+        ss.messages.append(("warning", f"“{name}” is outside the City of Chicago; showing all of Chicago."))
+        near = None
+    elif out["near"] and not near:
         ss.messages.append(("warning", f"Could not place “{out['near']}”; showing all of Chicago."))
-    ss.points = []
-    area = f"within 3 miles of {ss.near_name}" if ss.near else "all of Chicago"
-    ss.messages.append(("info", f"Request read by {src}. Role: {ss.role}. Sites to show: {ss.n}. "
-                                f"Area: {area}. Parking: {ss.parking}. Charger: {ss.charger}."))
+    ss.near, ss.near_name, ss.points = near, name if near else None, []
+    ss.anchor = ({"label": f"📍 {name}", "lat": near[0], "lon": near[1], "dist_mi": 0.0}
+                 if near and out.get("near_is_street_address") else None)
+    if near:
+        ss.radius = float(out["radius_mi"] or (1.0 if ss.anchor else 2.0 if src == "LLM" else 3.0))
+    area = f"within {ss.radius:g} mi of {name} (located by {how})" if near else "all of Chicago"
+    ss.messages.append(("info", f"Request read by {'Claude' if src == 'LLM' else 'the rule-based reader'}. "
+                                f"Role: {ss.role}. Sites to show: {ss.n}. Area: {area}. "
+                                f"Parking: {ss.parking}. Charger: {ss.charger}."))
     for note in out["notes"]:
         ss.messages.append(("warning", note))
 
@@ -66,8 +75,10 @@ def do_address():
     if not inside_service_area(lat, lon, data):
         ss.messages.append(("error", "That address is outside the City of Chicago, which this tool covers."))
         return
-    ss.points = [{"label": addr, "lat": lat, "lon": lon}]
-    ss.messages.append(("info", f"Located with: {src}."))
+    ss.points, ss.near, ss.near_name = [], (lat, lon), addr
+    ss.anchor = {"label": f"📍 {addr}", "lat": lat, "lon": lon, "dist_mi": 0.0}
+    ss.messages.append(("info", f"Located with: {src}. Your address is scored against alternative sites within "
+                                "the search radius you set below."))
 
 
 def do_csv():
@@ -103,7 +114,12 @@ def do_csv():
 
 
 def do_reset():
-    ss.messages, ss.points, ss.near, ss.near_name, ss.last_click = [], [], None, None, None
+    ss.messages, ss.points, ss.near, ss.near_name, ss.anchor, ss.last_click = [], [], None, None, None, None
+
+
+def do_test_llm():
+    ok, msg = llm.test_connection()
+    ss.messages = [("success" if ok else "error", f"Claude connection test: {msg}")]
 
 
 # ---------------------------------------------------------------- sidebar
@@ -118,6 +134,8 @@ with st.sidebar:
     st.text_input("Enter an address", key="address_text", placeholder="233 S Wacker Dr, Chicago")
     st.button("Score address", on_click=do_address, type="primary")
     st.caption("Or click a point on the map.")
+    st.slider("Search radius around the address or place (miles)", 0.25, 5.0, step=0.25, key="radius",
+              help="Alternative sites are only proposed inside this circle.")
 
     st.file_uploader("Or upload a CSV of addresses", type="csv", key="csv_file")
     st.button("Score addresses from file", on_click=do_csv)
@@ -150,10 +168,14 @@ with st.sidebar:
                                    key=f"w_{ss.role}_{k}", help=HELP.get(k))
 
     st.subheader("Settings")
+    llm_ok, llm_reason = llm.llm_status()
+    (st.success if llm_ok else st.warning)(llm_reason)
+    if llm_ok:
+        st.button("Test Claude connection", on_click=do_test_llm)
     st.checkbox("Use the Census geocoder (needs internet)", value=True, key="use_census")
     st.checkbox("Use Claude for the request, summary and check", value=True, key="use_llm",
-                disabled=not llm.llm_available(),
-                help=None if llm.llm_available() else "Add ANTHROPIC_API_KEY to turn this on. Rules and templates are used meanwhile.")
+                disabled=not llm_ok,
+                help=None if llm_ok else "Rules and templates are used until Claude is on.")
 
 # ---------------------------------------------------------------- scoring
 st.title("EV charging site scorer: Chicago")
@@ -167,7 +189,12 @@ for kind, text in ss.messages:
     getattr(st, kind)(text)
 
 area_view = not ss.points
-pool = ss.points if ss.points else candidate_points(data, ss.near)
+if ss.points:
+    pool = ss.points
+elif ss.near:
+    pool = local_candidates(data, ss.near, ss.radius) + ([dict(ss.anchor)] if ss.anchor else [])
+else:
+    pool = candidate_points(data)
 passed, excluded = score_pool(data, pool, weights, req, ss.parking, ss.charger)
 
 if passed.empty:
@@ -183,10 +210,30 @@ else:
 stab = stability(passed, weights, k) if k else None
 if stab:
     passed["stable"] = stab
-results = passed.head(ss.n) if area_view else passed
-view = (f"Best {len(results)} areas" + (f" near {ss.near_name}" if ss.near else " in Chicago")) if area_view \
-    else f"Scored {len(passed)} location(s) you provided"
+if area_view and ss.near:
+    min_sep = max(0.15, ss.radius / 4)
+    results = spread_out(passed[passed.label != (ss.anchor or {}).get("label")], ss.n, min_sep)
+else:
+    results = passed.head(ss.n) if area_view else passed
+anchor_row = None
+if ss.anchor is not None:
+    hit = passed[passed.label == ss.anchor["label"]]
+    if not hit.empty:
+        anchor_row = hit.iloc[0]
+        results = pd.concat([results, hit])
+if area_view and ss.near:
+    view = f"Best {len(results) - (anchor_row is not None)} sites within {ss.radius:g} mi of {ss.near_name}"
+elif area_view:
+    view = f"Best {len(results)} areas in Chicago"
+else:
+    view = f"Scored {len(passed)} location(s) you provided"
 st.subheader(view)
+if anchor_row is not None:
+    st.info(f"Your address ranks #{int(anchor_row['rank'])} of {len(passed)} sites within {ss.radius:g} mi, "
+            f"with a score of {anchor_row['score']:.1f}. Best nearby: {passed.iloc[0]['score']:.1f}. "
+            f"Proposed sites are at least {min_sep:.2g} mi apart.")
+elif ss.anchor is not None:
+    st.warning("Your address fails one of the requirements, so it is not ranked. See 'Removed by your requirements'.")
 cap = f"Assumed site: {ss.parking.lower()}, {ss.charger}."
 st.caption(cap + (f" {len(excluded)} location(s) removed by your requirements." if len(excluded) else ""))
 
@@ -194,7 +241,17 @@ left, right = st.columns([3, 2], gap="large")
 
 with left:
     center = [results.lat.mean(), results.lon.mean()]
-    m = folium.Map(location=center, zoom_start=12 if ss.points or ss.near else 11, tiles="OpenStreetMap")
+    if ss.near:
+        center = list(ss.near)
+    zoom = (15 if ss.radius <= 0.5 else 14 if ss.radius <= 1 else 13 if ss.radius <= 2 else 12) if ss.near else \
+        (12 if ss.points else 11)
+    m = folium.Map(location=center, zoom_start=zoom, tiles="OpenStreetMap")
+    if ss.near:
+        folium.Circle(list(ss.near), radius=ss.radius * 1609.34, color="#1e6f4f", weight=2, fill=True,
+                      fill_opacity=0.04, tooltip=f"Search radius: {ss.radius:g} mi").add_to(m)
+    if ss.anchor:
+        folium.Marker([ss.anchor["lat"], ss.anchor["lon"]], tooltip=ss.anchor["label"],
+                      icon=folium.Icon(color="red", icon="star")).add_to(m)
     for r in data.chargers.itertuples():
         dc = r.dc_ports > 0
         folium.CircleMarker([r.lat, r.lon], radius=4 if dc else 3, color="#c0392b" if dc else "#7f8c8d",
@@ -202,6 +259,8 @@ with left:
                             tooltip=f"{getattr(r, 'name', 'Charger')}: {r.l2_ports} Level 2, {r.dc_ports} DC fast"
                             ).add_to(m)
     for r in results.itertuples():
+        if ss.anchor and r.label == ss.anchor["label"]:
+            continue
         icon = folium.DivIcon(
             icon_size=(26, 26), icon_anchor=(13, 13),
             html=(f'<div style="background:#1e6f4f;color:white;border-radius:50%;width:26px;height:26px;'
@@ -213,20 +272,23 @@ with left:
         if click and (click["lat"], click["lng"]) != ss.last_click:
             ss.last_click = (click["lat"], click["lng"])
             if inside_service_area(click["lat"], click["lng"], data):
-                ss.points = [{"label": f"Map point {click['lat']:.4f}, {click['lng']:.4f}",
-                              "lat": click["lat"], "lon": click["lng"]}]
+                lbl = f"Map point {click['lat']:.4f}, {click['lng']:.4f}"
+                ss.points, ss.near, ss.near_name = [], (click["lat"], click["lng"]), lbl
+                ss.anchor = {"label": f"📍 {lbl}", "lat": click["lat"], "lon": click["lng"], "dist_mi": 0.0}
                 ss.messages = []
             else:
                 ss.messages = [("error", "That point is outside the City of Chicago, which this tool covers.")]
             st.rerun()
-        st.caption("Grey dots: Level 2 charger sites. Red dots: sites with DC fast. Green numbers: ranked locations.")
+        st.caption("Grey dots: Level 2 charger sites. Red dots: sites with DC fast. Green numbers: ranked sites. "
+                   "Red star: your address. Circle: search radius.")
     else:
         st.info("Install streamlit-folium to enable the clickable map: pip install streamlit-folium")
         st.map(results.rename(columns={"lon": "longitude", "lat": "latitude"})[["latitude", "longitude"]])
 
 with right:
-    cols = ["rank", "label", "score", "why"] + (["stable"] if stab else [])
-    show = results[cols].rename(columns={"rank": "Rank", "label": "Location", "score": "Score",
+    cols = ["rank", "label", "score"] + (["dist_mi"] if ss.near and "dist_mi" in results else []) + ["why"] + \
+        (["stable"] if stab else [])
+    show = results[cols].rename(columns={"rank": "Rank", "label": "Location", "score": "Score", "dist_mi": "Miles away",
                                          "why": "Strongest factors", "stable": f"Stays in top {k} (%)"})
     cfg = {"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f")}
     if stab:
@@ -272,7 +334,7 @@ with c1:
         st.success(f"{v['ok']} of {v['total']} numbers in this summary match the results table.")
     for u in v["unsupported"]:
         st.warning(f"Claim check: {u}")
-    st.caption(f"Written by: {'Claude (' + llm.MODEL + ')' if src == 'LLM' else 'template'}. "
+    st.caption(f"Written by: {'Claude (' + llm.MODEL + ')' if src == 'LLM' else 'template (Claude is off)'}. "
                f"Checked by: {v['source']}. The model only explains; the ranking comes from the scoring table.")
 with c2:
     contrib = pd.Series(row["_contrib"]).rename(index=LABELS)
