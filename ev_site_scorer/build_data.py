@@ -12,7 +12,8 @@ Outputs (all small, safe to commit):
     data/chargers.csv            AFDC open public stations: lat, lon, ports, l2_ports, dc_ports, network, open_date
     data/traffic_points.csv      IDOT AADT sampled every 150 m along each road segment
     data/tracts.csv              one row per Chicago census tract: centroid, population, housing, income, jobs
-    data/chicago_boundary.geojson  city outline used to reject points outside Chicago (and in the lake)
+    data/community_areas.geojson   the 77 official community areas (search by neighbourhood, labels)
+    data/chicago_boundary.geojson  city outline on land, used to reject points outside Chicago or in the lake
     data/build_log.txt           counts and checks, to paste into the report
 """
 import argparse
@@ -160,6 +161,35 @@ def build_tracts(key, acs_year=2024, tiger_year=2023):
     return t.reset_index(drop=True), boundary
 
 
+# ----------------------------------------------------------------------------- community areas
+AREA_SOURCES = [  # City of Chicago "Boundaries - Community Areas", drawn along the shoreline (no lake water)
+    "https://data.cityofchicago.org/api/geospatial/cauq-8yn6?method=export&format=GeoJSON",
+    "https://raw.githubusercontent.com/thisisdaryn/data/master/geo/chicago/Comm_Areas.geojson",  # mirror
+]
+
+
+def build_areas():
+    """77 community areas + the city outline on land. Replaces the Census place outline, which follows
+    the legal city limits and therefore includes part of Lake Michigan."""
+    import geopandas as gpd
+    for url in AREA_SOURCES:
+        try:
+            g = gpd.read_file(url)
+            break
+        except Exception as e:  # noqa: BLE001
+            print("Community areas not available from", url, e)
+    else:
+        raise SystemExit("Could not download Chicago community areas.")
+    g = g.to_crs("EPSG:4326")
+    g["name"] = g["community"].str.title().str.replace("Ohare", "O'Hare").str.replace("Mckinley", "McKinley")
+    g["number"] = g.get("area_numbe", g.get("area_num_1"))
+    g["geometry"] = g.geometry.buffer(0).simplify(0.00015, preserve_topology=True)
+    g[["name", "number", "geometry"]].to_file(f"{OUT}/community_areas.geojson", driver="GeoJSON")
+    gpd.GeoDataFrame(geometry=[g.union_all().buffer(0)], crs="EPSG:4326").to_file(
+        f"{OUT}/chicago_boundary.geojson", driver="GeoJSON")
+    log(f"Community areas: {len(g)} written; city outline follows the shoreline")
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -178,8 +208,7 @@ def main():
             sys.exit("Set CENSUS_KEY first (free: https://api.census.gov/data/key_signup.html)")
         t, boundary = build_tracts(key)
         t.to_csv(f"{OUT}/tracts.csv", index=False)
-        with open(f"{OUT}/chicago_boundary.geojson", "w") as f:
-            json.dump(json.loads(boundary.to_json()), f)
+    build_areas()   # also writes chicago_boundary.geojson (land only)
 
     with open(f"{OUT}/build_log.txt", "w") as f:
         f.write("\n".join(LOG) + "\n")

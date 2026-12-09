@@ -23,7 +23,7 @@ import pandas as pd
 
 import llm
 from scoring import (Data, ROLE_WEIGHTS, FACTORS, OFFLINE_GAZETTEER, candidate_points, miles_between,
-                     score_pool, stability)
+                     score_pool, spread_out, stability)
 
 OUT = []
 CUTOFF = "2024-01-01"
@@ -63,7 +63,8 @@ def main():
     spot = []
     for addr, (lat, lon) in OFFLINE_GAZETTEER.items():
         f = data.point_features(lat, lon)
-        spot.append({"address": addr.title(), "tract": f["tract"], "busiest road ¼ mi": f["busiest_road"],
+        spot.append({"address": addr.title(), "tract": f["tract"], "busiest street ¼ mi": f["busiest_road"],
+                     "ramp mi": f"{f['expressway_mi']:.2f}",
                      "AADT": f"{f['traffic']:,.0f}", "chargers 1 mi": f["chargers_1mi"], "DC 1 mi": f["dc_1mi"],
                      "nearest DC mi": f"{f['nearest_dc_mi']:.2f}",
                      "5+ unit homes": f"{f['multi_unit']:.0%}" if f["multi_unit"] == f["multi_unit"] else "n/a",
@@ -72,7 +73,7 @@ def main():
     table(pd.DataFrame(spot))
 
     # (2)+(3)+(6) top 10 per role -----------------------------------------------------------------
-    md("## 2-3. Top 10 areas per role (DC fast, open lot) and stability\n")
+    md("## 2-3. Top 10 areas per role (DC fast, open lot, at least 0.5 mi apart) and stability\n")
     timing, tops = {}, []
     for role in ROLE_WEIGHTS:
         t0 = time.time()
@@ -80,13 +81,14 @@ def main():
         stab = stability(passed, w, 10)
         timing[role] = time.time() - t0
         passed["stable"] = stab
-        top = passed.head(10)
+        top = spread_out(passed, 10, 0.5)   # same shortlist rule as the app
         tops.append(top.assign(role=role))
         md(f"### {role}\n")
         table(top[["rank", "label", "score", "why", "busiest_road", "traffic", "chargers_1mi", "stable"]]
               .rename(columns={"stable": "stays in top 10 (%)", "traffic": "AADT"}))
-        md(f"Median stability of the top 10: {np.median(stab[:10]):.0f}%. "
-           f"Top 10 that stay in at least 70% of runs: {sum(s >= 70 for s in stab[:10])}.\n")
+        st10 = list(top.stable)
+        md(f"Median stability of the shortlist: {np.median(st10):.0f}%. "
+           f"Sites that stay in the top 10 in at least 70% of runs: {sum(s >= 70 for s in st10)}.\n")
     a, b, cc = [set(t.label) for t in tops]
     md(f"Overlap of top 10 lists: fleet vs city {len(a & b)}, fleet vs property {len(a & cc)}, "
        f"city vs property {len(b & cc)}. Different users get different answers, as intended.\n")
@@ -160,10 +162,11 @@ def main():
                 right += out.get(key) == val
         return right, total
 
-    r, t = score_interp(llm.rule_interpret)
+    names = data.area_names
+    r, t = score_interp(lambda s: llm.rule_interpret(s, names))
     rows = [{"interpreter": "v2 rules", "fields correct": f"{r}/{t}"}]
     if llm.llm_available():
-        r2, t2 = score_interp(lambda s: llm.interpret(s)[0])
+        r2, t2 = score_interp(lambda s: llm.interpret(s, area_names=names)[0])
         rows.append({"interpreter": f"Claude ({llm.MODEL})", "fields correct": f"{r2}/{t2}"})
     md("Request interpretation on 8 test requests (expected values set by hand):\n")
     table(pd.DataFrame(rows))

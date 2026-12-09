@@ -22,6 +22,11 @@ LON_MIN, LON_MAX = -87.95, -87.52
 LOOP = (41.8819, -87.6278)
 MILES_PER_DEG_LAT = 69.0
 TRAFFIC_RADIUS_MI = 0.25
+HIGHWAY_ACCESS_MI = 1.0   # expressway bonus fades to zero at this distance from the nearest ramp
+# Limited-access roads: a lot next to them gets no drive-by traffic without an exit, so their counts
+# are kept out of the street traffic factor and used only as an "expressway access" bonus for DC fast.
+HIGHWAY_PATTERN = (r"expwy|expy|expressway|tollway|memori|memhwy|preside|skyway|lake shore dr|dan ryan|"
+                   r"connectr|\bi-?\d|\bi\s?\d|\bcd\b|\bto\b")
 
 
 def miles_between(lat1, lon1, lat2, lon2):
@@ -85,6 +90,34 @@ def _load_boundary(path):
     return [np.array(ring) for poly in polys for ring in poly]
 
 
+def _ring_centroid(ring):
+    x, y = ring[:, 0], ring[:, 1]
+    a = x * np.roll(y, -1) - np.roll(x, -1) * y
+    A = a.sum() / 2 or 1e-12
+    return float(((y + np.roll(y, -1)) * a).sum() / (6 * A)), float(((x + np.roll(x, -1)) * a).sum() / (6 * A))
+
+
+def _load_areas(path):
+    """Chicago's 77 community areas (City of Chicago boundaries, drawn along the shoreline)."""
+    with open(path) as f:
+        gj = json.load(f)
+    areas = []
+    for feat in gj["features"]:
+        geom = feat["geometry"]
+        polys = geom["coordinates"] if geom["type"] == "MultiPolygon" else [geom["coordinates"]]
+        rings = [np.array(r) for poly in polys for r in poly]
+        outer = max((np.array(poly[0]) for poly in polys), key=len)
+        allpts = np.vstack(rings)
+        clat, clon = _ring_centroid(outer)
+        if not _point_in_poly(clat, clon, rings):          # odd shape: use the vertex mean nearest point instead
+            clat, clon = float(outer[:, 1].mean()), float(outer[:, 0].mean())
+        extent = float(miles_between(clat, clon, allpts[:, 1], allpts[:, 0]).max())
+        areas.append({"name": feat["properties"]["name"], "rings": rings,
+                      "bbox": (allpts[:, 1].min(), allpts[:, 1].max(), allpts[:, 0].min(), allpts[:, 0].max()),
+                      "center": (clat, clon), "extent_mi": extent, "geojson": geom})
+    return areas
+
+
 class Data:
     """Loads the real layers from data/. `charger_cutoff` keeps only chargers opened before that date
     (used by the backtest in evaluate.py)."""
@@ -103,18 +136,30 @@ class Data:
             self.tracts = pd.read_csv(os.path.join(data_dir, "tracts.csv"), dtype={"GEOID": str})
             bpath = os.path.join(data_dir, "chicago_boundary.geojson")
             self.boundary = _load_boundary(bpath) if os.path.exists(bpath) else None
+            apath = os.path.join(data_dir, "community_areas.geojson")
+            self.areas = _load_areas(apath) if os.path.exists(apath) else []
         else:
             from fake_data import make_fake_chargers, make_fake_traffic, make_fake_tracts
             self.chargers, self.traffic, self.tracts = make_fake_chargers(), make_fake_traffic(), make_fake_tracts()
-            self.boundary = None
+            self.boundary, self.areas = None, []
             self.available = {"grid_capacity": True, "heat_risk": True, "flood_risk": True}
+        self.area_names = sorted(a["name"] for a in self.areas)
 
         self._ch = (self.chargers.lat.values, self.chargers.lon.values)
         self._dc = self.chargers.dc_ports.values > 0
-        self._tr = (self.traffic.lat.values, self.traffic.lon.values, self.traffic.aadt.values)
+        road = self.traffic.road.fillna("").astype(str) if "road" in self.traffic else pd.Series([""] * len(self.traffic))
+        self.traffic["highway"] = road.str.lower().str.contains(HIGHWAY_PATTERN, regex=True) | \
+            ((road.str.strip() == "") & (self.traffic.aadt > 60000))
+        hw = self.traffic.highway.values
+        st_ = self.traffic[~hw]
+        self._tr = (st_.lat.values, st_.lon.values, st_.aadt.values)
+        self._road = st_.road.fillna("").astype(str).values if "road" in st_ else np.array([""] * len(st_))
+        ramp = hw & road.str.lower().str.contains(r"\bto\b|connectr|\bcd\b", regex=True).values
+        self._hw = (self.traffic.lat.values[ramp], self.traffic.lon.values[ramp])  # exits = real access points
         self._ce = (self.tracts.lat.values, self.tracts.lon.values)
 
         keep = (self.tracts.population.fillna(0) > 0) | (self.tracts.jobs.fillna(0) > 0)
+        keep &= np.array([inside_service_area(la, lo, self) for la, lo in zip(self.tracts.lat, self.tracts.lon)])
         self.candidates = self.tracts.loc[keep, ["GEOID", "lat", "lon"]].reset_index(drop=True)
         feats = pd.DataFrame([self.point_features(r.lat, r.lon) for r in self.candidates.itertuples()])
         self.candidates = pd.concat([self.candidates, feats], axis=1)
@@ -123,6 +168,25 @@ class Data:
         # 5th-95th percentile scaling: expressways (up to ~344,000 vehicles/day) would otherwise squash
         # every ordinary street to the bottom of the traffic scale
         self.ranges = {c: (np.nanpercentile(feats[c], 5), np.nanpercentile(feats[c], 95)) for c in cols}
+
+    def area_of(self, lat, lon):
+        for a in self.areas:
+            b = a["bbox"]
+            if b[0] <= lat <= b[1] and b[2] <= lon <= b[3] and _point_in_poly(lat, lon, a["rings"]):
+                return a["name"]
+        return None
+
+    def find_area(self, text):
+        """Exact community-area name inside a piece of text (longest name first), or None."""
+        t = " " + re.sub(r"[^a-z' ]", " ", str(text).lower().replace("’", "'")) + " "
+        t = t.replace(" ohare ", " o'hare ")
+        for name in sorted(self.area_names, key=len, reverse=True):
+            if f" {name.lower()} " in t:
+                return name
+        return None
+
+    def area(self, name):
+        return next((a for a in self.areas if a["name"] == name), None)
 
     def point_features(self, lat, lon):
         d_ch = miles_between(lat, lon, *self._ch)
@@ -134,10 +198,12 @@ class Data:
         else:           # otherwise the nearest counted road
             road_idx = int(np.argmin(d_tr))
         traffic = float(self._tr[2][road_idx])
+        hw_mi = float(miles_between(lat, lon, *self._hw).min()) if len(self._hw[0]) else np.nan
         cell = self.tracts.iloc[int(np.argmin(d_ce))]
         within = d_ch <= 1.0
         g = lambda c, default=np.nan: float(cell[c]) if c in cell and pd.notna(cell[c]) else default
         return {
+            "community": self.area_of(lat, lon) or "",
             "tract": str(cell.get("GEOID", "")),
             "nearest_charger_mi": float(d_ch.min()) if len(d_ch) else np.nan,
             "nearest_dc_mi": float(d_ch[self._dc].min()) if self._dc.any() else np.nan,
@@ -145,7 +211,8 @@ class Data:
             "dc_1mi": int((within & self._dc).sum()),
             "l2_1mi": int((within & ~self._dc).sum()),
             "traffic": traffic,
-            "busiest_road": str(self.traffic.road.iloc[road_idx]) if "road" in self.traffic else "",
+            "busiest_road": self._road[road_idx],
+            "expressway_mi": hw_mi,
             "ev_proxy": g("median_income"),
             "grid_capacity": g("grid_capacity", 0.5),
             "pop_density": g("pop_density", 0.0),
@@ -180,14 +247,16 @@ LABELS = {
 GROUPS = [("Demand", ["traffic", "ev_proxy", "no_home", "daytime"]),
           ("Supply and site", ["competition", "grid_capacity", "climate"])]
 HELP = {
-    "traffic": "Highest IDOT daily traffic count within a quarter mile.",
+    "traffic": "Busiest counted street within a quarter mile (IDOT). Expressways are left out because a lot "
+               "next to one gets no traffic without an exit; for DC fast, being within a mile of an "
+               "expressway ramp adds a smaller bonus instead.",
     "ev_proxy": "Median household income of the tract (Census ACS). A proxy: EV owners skew to higher incomes. "
                 "Tract-level EV registrations are not public.",
     "no_home": "Share of homes in buildings with 5+ units, plus population density (Census ACS). "
                "These drivers are less likely to charge at home.",
     "daytime": "Jobs per square mile (Census LEHD), for charging while people work or shop.",
-    "competition": "Public charger sites within one mile (AFDC). Counts DC fast sites when you plan DC fast, "
-                   "Level 2 sites otherwise.",
+    "competition": "Public charger sites within one mile (AFDC). For DC fast: 60% weight on other DC fast sites, "
+                   "40% on all sites. For Level 2: all sites.",
     "grid_capacity": "Not available yet: ComEd's capacity map cannot be exported. Every site gets the same "
                      "neutral value, so this weight does not change the ranking.",
     "climate": "Uses the parking and charger type you pick. Local heat and flood layers are not loaded yet.",
@@ -210,16 +279,24 @@ def _scale(v, rng):
     return float(np.clip((v - lo) / (hi - lo + 1e-9), 0, 1))
 
 
+def highway_access(f):
+    d = f.get("expressway_mi", np.nan)
+    return 0.0 if d != d else float(np.clip(1 - d / HIGHWAY_ACCESS_MI, 0, 1))
+
+
 def factor_parts(data, f, parking, charger):
     """All factors on a 0-1 scale (1 = better)."""
-    comp_key = "dc_1mi" if charger == "DC fast" else "l2_1mi"
     mu = f["multi_unit"]
     return {
-        "traffic": _scale(f["traffic"], data.ranges["traffic"]),
+        "traffic": (0.75 * _scale(f["traffic"], data.ranges["traffic"]) + 0.25 * highway_access(f))
+        if charger == "DC fast" else _scale(f["traffic"], data.ranges["traffic"]),
         "ev_proxy": _scale(f["ev_proxy"], data.ranges["ev_proxy"]),
         "no_home": 0.6 * _scale(mu, data.ranges["multi_unit"]) + 0.4 * _scale(f["pop_density"], data.ranges["pop_density"]),
         "daytime": _scale(f["jobs_density"], data.ranges["jobs_density"]),
-        "competition": 1.0 - _scale(f[comp_key], data.ranges[comp_key]),
+        # DC fast competes mostly with other DC fast, but a block with 100+ Level 2 ports is not a gap either
+        "competition": (0.6 * (1 - _scale(f["dc_1mi"], data.ranges["dc_1mi"]))
+                        + 0.4 * (1 - _scale(f["chargers_1mi"], data.ranges["chargers_1mi"])))
+        if charger == "DC fast" else 1.0 - _scale(f["chargers_1mi"], data.ranges["chargers_1mi"]),
         "grid_capacity": _scale(f["grid_capacity"], data.ranges["grid_capacity"])
         if data.available["grid_capacity"] else 0.5,
         "climate": climate_score(parking, charger, f["heat_risk"], f["flood_risk"]),
@@ -286,9 +363,10 @@ def stability(passed, weights, k, runs=300, seed=0):
     return [float(x) for x in (hits / runs * 100).round(0)]
 
 
-def tract_label(geoid):
+def tract_label(geoid, community=""):
     g = str(geoid)
-    return f"Census tract {int(g[5:9])}.{g[9:]}" if len(g) == 11 else f"Area {g}"
+    base = f"tract {int(g[5:9])}.{g[9:]}" if len(g) == 11 else f"area {g}"
+    return f"{community} · {base}" if community else f"Census {base}"
 
 
 def candidate_points(data, near=None, radius_mi=3.0):
@@ -299,7 +377,7 @@ def candidate_points(data, near=None, radius_mi=3.0):
         if near is not None and miles_between(r.lat, r.lon, near[0], near[1]) > radius_mi:
             continue
         f = {c: getattr(r, c) for c in feat_cols}
-        out.append({"label": tract_label(r.GEOID), "lat": r.lat, "lon": r.lon, "_f": f})
+        out.append({"label": tract_label(r.GEOID, f.get("community", "")), "lat": r.lat, "lon": r.lon, "_f": f})
     return out
 
 
@@ -339,8 +417,9 @@ def geocode(address, use_census=True):
     return None
 
 
-def local_candidates(data, center, radius_mi, max_points=150):
-    """Candidate sites inside a circle: a regular grid of points plus tract centres, all inside Chicago.
+def local_candidates(data, center, radius_mi, max_points=150, within_area=None):
+    """Candidate sites inside a circle: a regular grid of points plus tract centres, all on land inside
+    Chicago. With `within_area`, only points inside that community area are kept.
     Spacing adapts so a 0.5-mile circle and a 5-mile circle both give a useful number of sites."""
     lat0, lon0 = center
     spacing = max(0.15, radius_mi * np.sqrt(np.pi / max_points))
@@ -352,16 +431,21 @@ def local_candidates(data, center, radius_mi, max_points=150):
         for j in range(-n, n + 1):
             lat, lon = lat0 + i * dlat, lon0 + j * dlon
             d = float(miles_between(lat0, lon0, lat, lon))
-            if d > radius_mi or (i == 0 and j == 0) or not inside_service_area(lat, lon, data):
+            if d > radius_mi or (i == 0 and j == 0 and not within_area) or not inside_service_area(lat, lon, data):
                 continue
             f = data.point_features(lat, lon)
-            road = f["busiest_road"].strip() or "unnamed road"
-            label = f"Near {road} ({lat:.4f}, {lon:.4f})"
+            if within_area and f["community"] != within_area:
+                continue
+            road = f["busiest_road"].strip().title() or "unnamed road"
+            where = f"{f['community']} · " if f["community"] else ""
+            label = f"{where}near {road} ({lat:.4f}, {lon:.4f})"
             if label in seen:
                 continue
             seen.add(label)
             out.append({"label": label, "lat": lat, "lon": lon, "dist_mi": round(d, 2), "_f": f})
     for p in candidate_points(data, center, radius_mi):
+        if within_area and p["_f"].get("community") != within_area:
+            continue
         p["dist_mi"] = round(float(miles_between(lat0, lon0, p["lat"], p["lon"])), 2)
         out.append(p)
     return out

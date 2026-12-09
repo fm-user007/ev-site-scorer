@@ -66,48 +66,84 @@ def _call(system, user, max_tokens=600):
 
 
 def _json(text):
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-    m = re.search(r"\{.*\}", text, flags=re.S)
-    return json.loads(m.group(0) if m else text)
+    """First JSON object in the reply. raw_decode stops at the end of that object, so any text Claude
+    adds after it (the cause of 'Extra data' errors) is ignored."""
+    text = re.sub(r"```(?:json)?", "", text)
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("no JSON object in the reply")
+    obj, _ = json.JSONDecoder().raw_decode(text[start:])
+    return obj
 
 
 # ----------------------------------------------------------------------------- 1. interpret
-INTERPRET_SYSTEM = f"""You turn a request about EV charger sites in Chicago into settings for a scoring tool.
+INTERPRET_SYSTEM = """You turn a request about EV charger sites in Chicago into settings for a scoring tool.
 Return ONLY a JSON object with these keys:
-"role": one of {json.dumps(list(ROLE_WEIGHTS))} or null,
+"role": one of {roles} or null,
 "n": number of sites wanted (integer 1-20) or null,
 "near": the Chicago place or address the user wants sites near, as written (e.g. "Hyde Park",
         "the Loop", "O'Hare", "5700 S Cottage Grove Ave", "the South Side") or null,
 "near_is_street_address": true if "near" is a street address with a house number, else false,
 "near_lat", "near_lon": approximate centre of that place in decimal degrees (inside the City of
         Chicago, latitude 41.64-42.03, longitude -87.95 to -87.52), or null if no place is given,
+"community_area": if the place is in or is one of Chicago's community areas listed below, the exact name
+        from that list (map informal names: Wicker Park -> West Town, Streeterville -> Near North Side,
+        Pilsen -> Lower West Side, South Loop -> Near South Side, Chinatown -> Armour Square,
+        Bronzeville -> Grand Boulevard, Wrigleyville -> Lake View, Andersonville -> Edgewater);
+        null for a street address, a landmark, or a whole side of the city,
 "radius_mi": how far around that centre to search, in miles: about 1 for a landmark or address,
         1.5-2 for a neighbourhood or community area, 3-6 for a whole side of the city; null if no place,
-"parking": one of {json.dumps(list(PARKING_TYPES))} or null,
-"charger": one of {json.dumps(list(CHARGER_TYPES))} or null,
+"parking": one of {parkings} or null,
+"charger": one of {chargers} or null,
 "notes": list of short strings for anything the tool cannot do (e.g. budget, a specific lot owner,
          areas outside Chicago) or that you had to guess.
 Use null when the request does not say. Do not invent preferences. Delivery vans, trucks and
 ride-hail fleets are "Fleet operator". Equity, residents without home charging or a city program
-are "City / municipality". Someone with their own lot or building is "Property owner"."""
+are "City / municipality". Someone with their own lot or building is "Property owner".
+If the place is outside the City of Chicago, set near to null and explain in notes.
+Return the JSON object only, with no text before or after it.
+Community areas: {areas}"""
 
 
-def rule_interpret(text):
+def interpret_system(area_names=()):
+    return INTERPRET_SYSTEM.format(roles=json.dumps(list(ROLE_WEIGHTS)), parkings=json.dumps(list(PARKING_TYPES)),
+                                   chargers=json.dumps(list(CHARGER_TYPES)),
+                                   areas=", ".join(area_names) or "(not loaded)")
+
+
+ALIASES = {"wicker park": "West Town", "ukrainian village": "West Town", "streeterville": "Near North Side",
+           "river north": "Near North Side", "gold coast": "Near North Side", "pilsen": "Lower West Side",
+           "south loop": "Near South Side", "chinatown": "Armour Square", "bronzeville": "Grand Boulevard",
+           "wrigleyville": "Lake View", "boystown": "Lake View", "andersonville": "Edgewater",
+           "bucktown": "Logan Square", "west loop": "Near West Side", "little village": "South Lawndale"}
+
+
+def rule_interpret(text, area_names=()):
     """v2 rule-based interpreter, kept as the fallback and as the baseline in evaluate.py."""
     t = text.lower()
     out = {"role": None, "n": None, "near": None, "parking": None, "charger": None, "notes": []}
     if any(w in t for w in ["fleet", "delivery", "van", "truck"]):
         out["role"] = "Fleet operator"
-    elif any(w in t for w in ["equity", "underserved", "city", "public"]):
+    elif any(w in t for w in ["equity", "underserved", "city", "municipal", "public", "residents"]):
         out["role"] = "City / municipality"
     elif any(w in t for w in ["my lot", "property", "parking lot", "building"]):
         out["role"] = "Property owner"
     m = re.search(r"\b(\d{1,2})\s+(?:sites?|locations?|spots?)", t)
     if m:
         out["n"] = int(m.group(1))
-    if "loop" in t or "downtown" in t:
+    out.update({"near_latlon": None, "radius_mi": None, "near_is_street_address": False, "community_area": None})
+    tt = " " + re.sub(r"[^a-z' ]", " ", t.replace("’", "'")) + " "
+    for alias, name in ALIASES.items():
+        if f" {alias} " in tt and name in area_names:
+            out["near"], out["community_area"] = alias.title(), name
+            break
+    else:
+        for name in sorted(area_names, key=len, reverse=True):
+            if f" {name.lower()} " in tt:
+                out["near"], out["community_area"] = name, name
+                break
+    if not out["near"] and ("loop" in t or "downtown" in t):
         out["near"] = "the Loop"
-    out.update({"near_latlon": None, "radius_mi": None, "near_is_street_address": False})
     if "underground" in t or "heated" in t:
         out["parking"] = "Underground or heated garage"
     elif "garage" in t or "covered" in t:
@@ -123,14 +159,15 @@ def rule_interpret(text):
     return out
 
 
-def _clean(out):
+def _clean(out, area_names=()):
     """Never trust the LLM output blindly: keep only allowed values."""
     clean = {"role": out.get("role") if out.get("role") in ROLE_WEIGHTS else None,
              "parking": out.get("parking") if out.get("parking") in PARKING_TYPES else None,
              "charger": out.get("charger") if out.get("charger") in CHARGER_TYPES else None,
              "near": out.get("near") if isinstance(out.get("near"), str) and out.get("near").strip() else None,
              "notes": [str(n) for n in out.get("notes") or []][:5],
-             "near_is_street_address": bool(out.get("near_is_street_address"))}
+             "near_is_street_address": bool(out.get("near_is_street_address")),
+             "community_area": out.get("community_area") if out.get("community_area") in area_names else None}
     try:
         lat, lon = float(out.get("near_lat")), float(out.get("near_lon"))
         ok = 41.64 <= lat <= 42.03 and -87.95 <= lon <= -87.52
@@ -150,41 +187,47 @@ def _clean(out):
     return clean
 
 
-def interpret(text, use_llm=True):
+def interpret(text, use_llm=True, area_names=()):
     """Returns (settings, source). `near` is a place name; resolve_near() turns it into coordinates."""
     if use_llm and llm_available() and text.strip():
         try:
-            return _clean(_json(_call(INTERPRET_SYSTEM, text, 300))), "LLM"
+            out = _clean(_json(_call(interpret_system(area_names), text, 400)), area_names)
+            if not out["community_area"]:   # Claude missed an exact name that is in the text: catch it
+                out["community_area"] = rule_interpret(text, area_names)["community_area"]
+            return out, "LLM"
         except Exception as e:  # noqa: BLE001
-            out = rule_interpret(text)
+            out = rule_interpret(text, area_names)
             out["notes"].append(f"Claude call failed ({type(e).__name__}: {str(e)[:150]}); "
                                 "used the rule-based reader.")
             return out, "rules"
-    return rule_interpret(text), "rules"
+    return rule_interpret(text, area_names), "rules"
 
 
 PLACES = {"the loop": LOOP, "loop": LOOP, "downtown": LOOP,
           "o'hare": (41.9786, -87.9048), "ohare": (41.9786, -87.9048), "midway": (41.7868, -87.7522)}
 
 
-def resolve_near(out, geocode_fn):
-    """Returns (lat_lon, name, how). Street addresses go to the Census geocoder first; named places use
-    Claude's coordinates; a few landmarks are hard-coded as a fallback."""
+def resolve_near(out, geocode_fn, data=None):
+    """Returns (lat_lon, name, how, community_area). Order: street address -> Census geocoder;
+    community area -> its official outline; other place -> Claude's coordinates; then landmarks."""
     near = out.get("near")
+    area = data.area(out.get("community_area")) if data is not None and out.get("community_area") else None
+    if area and not out.get("near_is_street_address"):
+        return area["center"], area["name"], "official community-area boundary", area["name"]
     if not near:
-        return None, None, None
+        return None, None, None, None
     if out.get("near_is_street_address") or re.match(r"^\s*\d+\s", near):
         res = geocode_fn(near)
         if res:
-            return (res[0], res[1]), near, "Census geocoder"
+            return (res[0], res[1]), near, "Census geocoder", None
     if out.get("near_latlon"):
-        return out["near_latlon"], near, "approximate centre from Claude"
+        return out["near_latlon"], near, "approximate centre from Claude", None
     key = near.lower().strip().replace("’", "'")
     for name, pt in PLACES.items():
         if name in key:
-            return pt, near, "built-in landmark"
+            return pt, near, "built-in landmark", None
     res = geocode_fn(near)
-    return ((res[0], res[1]), near, "Census geocoder") if res else (None, None, None)
+    return ((res[0], res[1]), near, "Census geocoder", None) if res else (None, None, None, None)
 
 
 # ----------------------------------------------------------------------------- 2. memo
@@ -192,7 +235,8 @@ def facts_for(row, k=None, stab=None):
     """The only numbers the memo may use, already formatted the way they must appear."""
     f = {
         "location": str(row.label), "score": f"{row.score:.1f}", "strongest_factors": row.why,
-        "traffic_vehicles_per_day": f"{row.traffic:,.0f}", "busiest_road_nearby": str(row.get("busiest_road", "")),
+        "traffic_vehicles_per_day": f"{row.traffic:,.0f}", "busiest_street_nearby": str(row.get("busiest_road", "")),
+        "nearest_expressway_ramp_miles": f"{row.expressway_mi:.1f}" if row.get("expressway_mi") == row.get("expressway_mi") else "n/a",
         "charger_sites_within_1_mile": f"{int(row.chargers_1mi)}",
         "dc_fast_sites_within_1_mile": f"{int(row.dc_1mi)}",
         "nearest_charger_miles": f"{row.nearest_charger_mi:.1f}",
@@ -223,7 +267,7 @@ Rules:
 def template_memo(row, role, k=None, stab=None):
     f = facts_for(row, k, stab)
     text = (f"{f['location']} scores {f['score']} out of 100 for a {role.lower()}. It scores well on "
-            f"{f['strongest_factors']}. The busiest counted road within a quarter mile carries about "
+            f"{f['strongest_factors']}. The busiest counted street within a quarter mile carries about "
             f"{f['traffic_vehicles_per_day']} vehicles per day. There are {f['charger_sites_within_1_mile']} public "
             f"charger sites within one mile, {f['dc_fast_sites_within_1_mile']} of them with DC fast; the nearest "
             f"charger is {f['nearest_charger_miles']} miles away. About {f['share_homes_in_5plus_unit_buildings_pct']}% "

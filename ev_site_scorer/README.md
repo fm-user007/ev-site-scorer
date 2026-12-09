@@ -8,14 +8,17 @@ summary, and checks that summary against the results table.
 | Part | v2 | v3 |
 |---|---|---|
 | Chargers | Fake points | AFDC open public stations (DC fast and Level 2 counted separately) |
-| Traffic | Fake counts | IDOT AADT 2025, busiest counted road within ¼ mile |
+| Traffic | Fake counts | IDOT AADT 2025: busiest counted *street* within ¼ mile. Expressways are excluded (no access without an exit); for DC fast, distance to the nearest expressway ramp adds a bonus |
 | EV ownership | Fake | Median household income (Census ACS), labelled as a proxy |
 | Need for public charging | Fake | Share of homes in 5+ unit buildings + density (Census ACS) |
 | Daytime activity | Fake | Jobs per square mile (Census LEHD) |
 | Candidate areas | Grid cells | ~780 Chicago census tracts |
-| Service area | Box + rough lake line | City of Chicago outline |
+| Service area | Box + rough lake line | City of Chicago land outline from the 77 official community areas (no sites in the lake) |
+| Neighbourhood requests | Loop only | Any of the 77 community areas, plus common names (Pilsen, Wicker Park, South Loop…): sites are searched inside the official outline |
+| Address search | Address scored alone | Address scored against alternatives inside a radius you choose (0.25–5 mi), shown on the map |
+| Shortlist | Top n | Top n, spaced at least 0.5 mi apart city-wide (¼ of the radius around an address) |
 | Scaling | Min-max | 5th–95th percentile (expressways no longer flatten every street) |
-| Competition | All chargers | DC fast sites if you plan DC fast, Level 2 sites otherwise |
+| Competition | All chargers | DC fast: 60% other DC fast sites + 40% all sites. Level 2: all sites |
 | Interpret / summary / verify | Rules and templates | Claude, with the rules and templates as automatic fallback |
 | Grid, heat, flood | Fake | Not loaded: neutral value, no effect on the ranking, flagged in the app |
 
