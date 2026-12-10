@@ -72,7 +72,9 @@ def _json(text):
     start = text.find("{")
     if start < 0:
         raise ValueError("no JSON object in the reply")
-    obj, _ = json.JSONDecoder().raw_decode(text[start:])
+    # strict=False accepts raw line breaks or tabs inside strings (e.g. a multi-line note), which strict
+    # JSON forbids and which caused "Invalid control character" errors
+    obj, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
     return obj
 
 
