@@ -81,6 +81,11 @@ def _json(text):
 # ----------------------------------------------------------------------------- 1. interpret
 INTERPRET_SYSTEM = """You turn a request about EV charger sites in Chicago into settings for a scoring tool.
 Return ONLY a JSON object with these keys:
+"is_request": true if the text asks where to put EV chargers or gives at least one usable setting
+        (place, role, number of sites, charger or parking type); false for greetings, thanks, unrelated
+        questions, gibberish, or text too vague to act on,
+"clarification": when is_request is false, one short friendly sentence in the user's language saying what
+        the tool needs (who they are, where in Chicago, how many sites); otherwise null,
 "role": one of {roles} or null,
 "n": number of sites wanted (integer 1-20) or null,
 "near": the Chicago place or address the user wants sites near, as written (e.g. "Hyde Park",
@@ -120,6 +125,10 @@ ALIASES = {"wicker park": "West Town", "ukrainian village": "West Town", "street
            "bucktown": "Logan Square", "west loop": "Near West Side", "little village": "South Lawndale"}
 
 
+CLARIFY = ("I could not find a charger-site request in that. Tell me who you are (fleet, city or property "
+           "owner), where in Chicago, and how many sites, e.g. \"5 DC fast sites in Hyde Park for a delivery fleet\".")
+
+
 def rule_interpret(text, area_names=()):
     """v2 rule-based interpreter, kept as the fallback and as the baseline in evaluate.py."""
     t = text.lower()
@@ -146,6 +155,10 @@ def rule_interpret(text, area_names=()):
                 break
     if not out["near"] and ("loop" in t or "downtown" in t):
         out["near"] = "the Loop"
+    topical = any(w in t for w in ["charg", " ev", "ev ", "electric", "site", "station", "location", "spot",
+                                   "plug", "parking", "garage", "fleet"])
+    out["is_request"] = topical or any(out[k] for k in ("role", "n", "near", "parking", "charger"))
+    out["clarification"] = None
     if "underground" in t or "heated" in t:
         out["parking"] = "Underground or heated garage"
     elif "garage" in t or "covered" in t:
@@ -169,6 +182,8 @@ def _clean(out, area_names=()):
              "near": out.get("near") if isinstance(out.get("near"), str) and out.get("near").strip() else None,
              "notes": [str(n) for n in out.get("notes") or []][:5],
              "near_is_street_address": bool(out.get("near_is_street_address")),
+             "is_request": out.get("is_request") is not False,
+             "clarification": str(out["clarification"]) if out.get("clarification") else None,
              "community_area": out.get("community_area") if out.get("community_area") in area_names else None}
     try:
         lat, lon = float(out.get("near_lat")), float(out.get("near_lon"))

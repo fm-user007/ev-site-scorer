@@ -27,7 +27,7 @@ def get_data():
 
 data = get_data()
 ss = st.session_state
-for k, v in {"role": "Fleet operator", "points": [], "n": 5, "near": None, "near_name": None, "anchor": None, "area": None,
+for k, v in {"role": "Fleet operator", "points": [], "n": 5, "near": None, "near_name": None, "anchor": None, "area": None, "clarify": None,
              "radius": 1.0, "last_click": None, "messages": [], "parking": DEFAULT_PARKING,
              "charger": DEFAULT_CHARGER}.items():
     ss.setdefault(k, v)
@@ -37,6 +37,11 @@ for k, v in {"role": "Fleet operator", "points": [], "n": 5, "near": None, "near
 def do_interpret():
     ss.messages = []
     out, src = llm.interpret(ss.get("request_text", ""), use_llm=ss.get("use_llm", True), area_names=data.area_names)
+    if not out.get("is_request", True):
+        # Not a usable request: show nothing ranked, ask the user to clarify instead
+        ss.clarify = out.get("clarification") or llm.CLARIFY
+        return
+    ss.clarify = None
     for key in ("role", "parking", "charger"):
         if out[key]:
             ss[key] = out[key]
@@ -67,6 +72,7 @@ def do_interpret():
 
 def do_address():
     ss.messages = []
+    ss.clarify = None
     addr = ss.get("address_text", "").strip()
     if not addr:
         ss.messages.append(("warning", "Type an address first."))
@@ -87,6 +93,7 @@ def do_address():
 
 def do_csv():
     ss.messages = []
+    ss.clarify = None
     f = ss.get("csv_file")
     if f is None:
         ss.messages.append(("warning", "Upload a CSV with an 'address' column first."))
@@ -118,6 +125,7 @@ def do_csv():
 
 
 def do_reset():
+    ss.clarify = None
     ss.messages, ss.points, ss.near, ss.near_name, ss.anchor, ss.last_click = [], [], None, None, None, None
     ss.area = None
 
@@ -194,6 +202,15 @@ else:
     st.warning("data/ folder not found: showing FAKE sample data. Run build_data.py first.")
 for kind, text in ss.messages:
     getattr(st, kind)(text)
+
+if ss.clarify:
+    st.warning(f"**Please clarify your request.** {ss.clarify}")
+    st.markdown("Examples you can paste in the request box:\n"
+                "- `5 DC fast sites in Hyde Park for a delivery fleet`\n"
+                "- `Overnight Level 2 chargers for renters in Rogers Park, 4 sites, city program`\n"
+                "- `I own a covered garage near 1901 W Madison St, is it a good spot?`\n\n"
+                "Or enter an address, click the map, or press **Show best areas instead**.")
+    st.stop()
 
 area_view = not ss.points
 if ss.points:
@@ -294,7 +311,7 @@ with left:
                 lbl = f"Map point {click['lat']:.4f}, {click['lng']:.4f}"
                 ss.points, ss.near, ss.near_name, ss.area = [], (click["lat"], click["lng"]), lbl, None
                 ss.anchor = {"label": f"📍 {lbl}", "lat": click["lat"], "lon": click["lng"], "dist_mi": 0.0}
-                ss.messages = []
+                ss.messages, ss.clarify = [], None
             else:
                 ss.messages = [("error", "That point is outside the City of Chicago, which this tool covers.")]
             st.rerun()
